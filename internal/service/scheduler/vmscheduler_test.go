@@ -335,24 +335,19 @@ func setupClient() client.Client {
 	return fakeClient
 }
 
-func TestScheduleVM_FailureDomainPinsZoneCandidates(t *testing.T) {
-	// A machine whose CAPI failure domain is set must only be scheduled on the
-	// nodes of that availability zone, whatever the cluster's allowed nodes.
-	// The strict mock makes any query to a node outside the zone fail the test.
+// newFailureDomainMachineScope builds a MachineScope whose machine is pinned to the
+// given failure domain, on a cluster restricted to the given allowed nodes and
+// configured with the given availability zones.
+func newFailureDomainMachineScope(t *testing.T, allowedNodes []string, azs []infrav1.AvailabilityZoneSpec, failureDomain string) (*scope.MachineScope, *proxmoxtest.MockClient) {
 	ctrlClient := setupClient()
-
-	ipamHelper := &ipam.Helper{}
 
 	proxmoxCluster := infrav1.ProxmoxCluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "bar",
 		},
 		Spec: infrav1.ProxmoxClusterSpec{
-			AllowedNodes: []string{"pve1", "pve2", "pve3"},
-			AvailabilityZones: []infrav1.AvailabilityZoneSpec{
-				{Name: "az-1", Nodes: []string{"pve1"}},
-				{Name: "az-2", Nodes: []string{"pve2"}},
-			},
+			AllowedNodes:      allowedNodes,
+			AvailabilityZones: azs,
 		},
 		Status: infrav1.ProxmoxClusterStatus{
 			NodeLocations: &infrav1.NodeLocations{
@@ -361,8 +356,7 @@ func TestScheduleVM_FailureDomainPinsZoneCandidates(t *testing.T) {
 			},
 		},
 	}
-	err := ctrlClient.Create(context.Background(), &proxmoxCluster)
-	require.NoError(t, err)
+	require.NoError(t, ctrlClient.Create(context.Background(), &proxmoxCluster))
 
 	proxmoxMachine := &infrav1.ProxmoxMachine{
 		ObjectMeta: metav1.ObjectMeta{
@@ -376,13 +370,13 @@ func TestScheduleVM_FailureDomainPinsZoneCandidates(t *testing.T) {
 		},
 	}
 
-	fakeProxmoxClient := proxmoxtest.NewMockClient(t)
 	cluster := &clusterv1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "bar",
 			Namespace: "default",
 		},
 	}
+	fakeProxmoxClient := proxmoxtest.NewMockClient(t)
 	machineScope, err := scope.NewMachineScope(scope.MachineScopeParams{
 		Client: ctrlClient,
 		Machine: &clusterv1.Machine{
@@ -391,7 +385,7 @@ func TestScheduleVM_FailureDomainPinsZoneCandidates(t *testing.T) {
 				Namespace: "default",
 			},
 			Spec: clusterv1.MachineSpec{
-				FailureDomain: "az-1",
+				FailureDomain: failureDomain,
 			},
 		},
 		Cluster: cluster,
@@ -401,9 +395,24 @@ func TestScheduleVM_FailureDomainPinsZoneCandidates(t *testing.T) {
 			ProxmoxClient:  fakeProxmoxClient,
 		},
 		ProxmoxMachine: proxmoxMachine,
-		IPAMHelper:     ipamHelper,
+		IPAMHelper:     &ipam.Helper{},
 	})
 	require.NoError(t, err)
+
+	return machineScope, fakeProxmoxClient
+}
+
+func TestScheduleVM_FailureDomainPinsZoneCandidates(t *testing.T) {
+	// A machine whose CAPI failure domain is set must only be scheduled on the
+	// nodes of that availability zone, whatever the cluster's allowed nodes.
+	// The strict mock makes any query to a node outside the zone fail the test.
+	machineScope, fakeProxmoxClient := newFailureDomainMachineScope(t,
+		[]string{"pve1", "pve2", "pve3"},
+		[]infrav1.AvailabilityZoneSpec{
+			{Name: "az-1", Nodes: []string{"pve1"}},
+			{Name: "az-2", Nodes: []string{"pve2"}},
+		},
+		"az-1")
 
 	// Only az-1's node is a candidate: pve1 is the only node queried.
 	fakeProxmoxClient.EXPECT().GetReservableMemoryBytes(context.Background(), "pve1", int64(100)).Return(miBytes(50), nil)
@@ -440,69 +449,15 @@ func TestScheduleVM_FailureDomainRejectsEmptyCandidates(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			ctrlClient := setupClient()
+			machineScope, _ := newFailureDomainMachineScope(t,
+				test.allowedNodes,
+				[]infrav1.AvailabilityZoneSpec{
+					{Name: "az-1", Nodes: []string{"pve1"}},
+					{Name: "az-9", Nodes: []string{"pve9"}},
+				},
+				test.failureDomain)
 
-			proxmoxCluster := infrav1.ProxmoxCluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "bar",
-				},
-				Spec: infrav1.ProxmoxClusterSpec{
-					AllowedNodes: test.allowedNodes,
-					AvailabilityZones: []infrav1.AvailabilityZoneSpec{
-						{Name: "az-1", Nodes: []string{"pve1"}},
-						{Name: "az-9", Nodes: []string{"pve9"}},
-					},
-				},
-				Status: infrav1.ProxmoxClusterStatus{
-					NodeLocations: &infrav1.NodeLocations{
-						ControlPlane: []infrav1.NodeLocation{},
-						Workers:      []infrav1.NodeLocation{},
-					},
-				},
-			}
-			require.NoError(t, ctrlClient.Create(context.Background(), &proxmoxCluster))
-
-			proxmoxMachine := &infrav1.ProxmoxMachine{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "foo-machine",
-					Labels: map[string]string{
-						"cluster.x-k8s.io/cluster-name": "bar",
-					},
-				},
-				Spec: infrav1.ProxmoxMachineSpec{
-					MemoryMiB: new(int32(10)),
-				},
-			}
-
-			cluster := &clusterv1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "bar",
-					Namespace: "default",
-				},
-			}
-			machineScope, err := scope.NewMachineScope(scope.MachineScopeParams{
-				Client: ctrlClient,
-				Machine: &clusterv1.Machine{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "foo-machine",
-						Namespace: "default",
-					},
-					Spec: clusterv1.MachineSpec{
-						FailureDomain: test.failureDomain,
-					},
-				},
-				Cluster: cluster,
-				InfraCluster: &scope.ClusterScope{
-					Cluster:        cluster,
-					ProxmoxCluster: &proxmoxCluster,
-					ProxmoxClient:  proxmoxtest.NewMockClient(t),
-				},
-				ProxmoxMachine: proxmoxMachine,
-				IPAMHelper:     &ipam.Helper{},
-			})
-			require.NoError(t, err)
-
-			_, err = ScheduleVM(context.Background(), machineScope)
+			_, err := ScheduleVM(context.Background(), machineScope)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), test.expected)
 			require.Contains(t, err.Error(), test.failureDomain)
